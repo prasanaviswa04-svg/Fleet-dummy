@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 def get_db():
     from server import db
     return db
@@ -11,11 +11,9 @@ from typing import List, Optional
 from datetime import datetime
 from pathlib import Path
 import uuid
+import base64
 
 router = APIRouter(prefix="/users", tags=["Users"])
-
-PHOTO_DIR = Path(__file__).parent.parent / "uploads" / "photos"
-PHOTO_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ===== Profile Endpoints (MUST be before /{user_id} routes) =====
@@ -96,9 +94,17 @@ async def upload_profile_photo(
         raise HTTPException(status_code=400, detail="File too large. Max 10MB.")
 
     filename = f"{current_user['sub']}{ext}"
-    filepath = PHOTO_DIR / filename
-    with open(filepath, "wb") as f:
-        f.write(content)
+
+    # Remove any existing photo for this user
+    await db.photos.delete_many({"user_id": current_user["sub"]})
+
+    # Store photo as base64 in MongoDB photos collection
+    await db.photos.insert_one({
+        "user_id": current_user["sub"],
+        "filename": filename,
+        "content_b64": base64.b64encode(content).decode('utf-8'),
+        "content_type": file.content_type or "image/jpeg",
+    })
 
     photo_url = f"/api/users/photo/{filename}"
     await db.users.update_one(
@@ -120,11 +126,8 @@ async def remove_profile_photo(current_user: dict = Depends(get_current_user)):
     if not photo_url:
         raise HTTPException(status_code=400, detail="No profile photo to remove")
 
-    # Delete the file from disk
-    filename = photo_url.split("/")[-1]
-    filepath = PHOTO_DIR / filename
-    if filepath.exists():
-        filepath.unlink()
+    # Delete photo from MongoDB photos collection
+    await db.photos.delete_many({"user_id": current_user["sub"]})
 
     # Clear photo_url in DB
     await db.users.update_one(
@@ -137,10 +140,14 @@ async def remove_profile_photo(current_user: dict = Depends(get_current_user)):
 
 @router.get("/photo/{filename}")
 async def serve_photo(filename: str):
-    filepath = PHOTO_DIR / filename
-    if not filepath.exists():
+    db = get_db()
+    photo = await db.photos.find_one({"filename": filename})
+    if not photo or not photo.get("content_b64"):
         raise HTTPException(status_code=404, detail="Photo not found")
-    return FileResponse(str(filepath))
+
+    content = base64.b64decode(photo["content_b64"])
+    content_type = photo.get("content_type", "image/jpeg")
+    return Response(content=content, media_type=content_type)
 
 
 @router.get("/profile-edits")

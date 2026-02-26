@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from utils.permissions import get_current_user
 from typing import Optional
@@ -26,9 +26,6 @@ class DocumentMetadataBody(BaseModel):
 def get_db():
     from server import db
     return db
-
-UPLOAD_DIR = Path(__file__).parent.parent / "uploads"
-UPLOAD_DIR.mkdir(exist_ok=True)
 
 ALLOWED_EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png', '.doc', '.docx'}
 
@@ -96,6 +93,11 @@ async def create_document_metadata(
         }
         doc_key = doc_type_map.get(document_type.lower())
         if doc_key:
+            # Ensure documents field is not null (dot notation fails on null)
+            await get_db().vehicles.update_one(
+                {"id": entity_id, "documents": None},
+                {"$set": {"documents": {}}}
+            )
             await get_db().vehicles.update_one(
                 {"id": entity_id},
                 {"$set": {f"documents.{doc_key}": expiry_date}}
@@ -162,6 +164,11 @@ async def save_document_metadata_json(
             }
             doc_key = doc_type_map.get(body.document_type.lower())
             if doc_key:
+                # Ensure documents field is not null (dot notation fails on null)
+                await get_db().vehicles.update_one(
+                    {"id": body.entity_id, "documents": None},
+                    {"$set": {"documents": {}}}
+                )
                 await get_db().vehicles.update_one(
                     {"id": body.entity_id},
                     {"$set": {f"documents.{doc_key}": body.expiry_date}}
@@ -190,22 +197,19 @@ async def attach_file_to_document(
     if file_ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="File type not allowed. Use PDF, JPG, or PNG.")
 
-    filename = f"{doc_id}{file_ext}"
-    file_path = UPLOAD_DIR / filename
-
     content = await file.read()
-    with open(file_path, "wb") as buffer:
-        buffer.write(content)
 
     await db.documents.update_one({"id": doc_id}, {"$set": {
         "filename": file.filename,
-        "file_path": str(file_path),
+        "file_path": None,
         "file_url": f"/api/documents/file/{doc_id}{file_ext}",
+        "file_content_b64": base64.b64encode(content).decode('utf-8'),
+        "file_content_type": file.content_type or "application/octet-stream",
         "status": "uploaded",
         "updated_at": datetime.now().isoformat()
     }})
 
-    updated = await db.documents.find_one({"id": doc_id}, {"_id": 0})
+    updated = await db.documents.find_one({"id": doc_id}, {"_id": 0, "file_content_b64": 0})
     return {"message": "File attached successfully", "document": updated}
 
 
@@ -227,18 +231,7 @@ async def upload_document(
             raise HTTPException(status_code=400, detail="File type not allowed")
 
         file_id = str(uuid.uuid4())
-        filename = f"{file_id}{file_ext}"
         content = await file.read()
-
-        # Try filesystem first, fall back to MongoDB storage
-        file_path_str = None
-        try:
-            file_path = UPLOAD_DIR / filename
-            with open(file_path, "wb") as buffer:
-                buffer.write(content)
-            file_path_str = str(file_path)
-        except Exception as fs_err:
-            logger.warning(f"Filesystem write failed, storing in MongoDB: {fs_err}")
 
         document_record = {
             "id": file_id,
@@ -250,18 +243,15 @@ async def upload_document(
             "expiry_date": expiry_date,
             "issuing_authority": issuing_authority,
             "filename": file.filename,
-            "file_path": file_path_str,
+            "file_path": None,
             "file_url": f"/api/documents/file/{file_id}{file_ext}",
+            "file_content_b64": base64.b64encode(content).decode('utf-8'),
+            "file_content_type": file.content_type or "application/octet-stream",
             "uploaded_by": current_user["sub"],
             "created_at": datetime.now().isoformat(),
             "updated_at": datetime.now().isoformat(),
             "status": "uploaded"
         }
-
-        # If filesystem failed, store in MongoDB as base64
-        if file_path_str is None:
-            document_record["file_content_b64"] = base64.b64encode(content).decode('utf-8')
-            document_record["file_content_type"] = file.content_type or "application/octet-stream"
 
         await get_db().documents.insert_one(document_record)
         del document_record["_id"]
@@ -293,6 +283,11 @@ async def upload_document(
             }
             doc_key = doc_type_map.get(document_type.lower())
             if doc_key:
+                # Ensure documents field is not null (dot notation fails on null)
+                await get_db().vehicles.update_one(
+                    {"id": entity_id, "documents": None},
+                    {"$set": {"documents": {}}}
+                )
                 await get_db().vehicles.update_one(
                     {"id": entity_id},
                     {"$set": {f"documents.{doc_key}": expiry_date}}
@@ -312,12 +307,6 @@ async def upload_document(
 
 @router.get("/file/{filename}")
 async def serve_document_file(filename: str):
-    # Try filesystem first
-    file_path = UPLOAD_DIR / filename
-    if file_path.exists():
-        return FileResponse(str(file_path))
-
-    # Fall back to MongoDB stored content
     doc_id = filename.rsplit('.', 1)[0] if '.' in filename else filename
     db = get_db()
     doc = await db.documents.find_one({"id": doc_id})
